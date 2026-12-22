@@ -1,0 +1,193 @@
+name: Build invoice-app (All-in-One)
+
+on:
+  push:
+    branches: [ "main" ]
+  workflow_dispatch:
+
+env:
+  # ضع رابط Google Apps Script Web App هنا (أو اربطه بـ Secrets)
+  GAS_WEB_APP_URL: "https://script.google.com/macros/s/YOUR_DEPLOY_ID/exec"
+  # إذا أردت وضع قيمة Base64 لملف التوقيع مباشرة هنا (غير موصى به أمنياً):
+  KEYSTORE_BASE64_INLINE: ""
+  KEY_ALIAS_INLINE: "my-key-alias"
+  KEY_PASSWORD_INLINE: "CHANGE_ME"
+  STORE_PASSWORD_INLINE: "CHANGE_ME"
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Prepare project files & signing secrets
+        shell: bash
+        env:
+          SECRET_KEYSTORE: ${{ secrets.KEYSTORE_BASE64 }}
+          SECRET_ALIAS: ${{ secrets.KEY_ALIAS }}
+          SECRET_KEY_PASS: ${{ secrets.KEY_PASSWORD }}
+          SECRET_STORE_PASS: ${{ secrets.STORE_PASSWORD }}
+        run: |
+          set -e
+          mkdir -p app/src/main/java/com/store/invoice app/src/main/assets app/src/main/res/xml
+
+          # 1) AndroidManifest.xml
+          cat <<'EOF' > app/src/main/AndroidManifest.xml
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-permission android:name="android.permission.INTERNET" />
+            <application
+              android:label="مشروع 2026م"
+              android:usesCleartextTraffic="true"
+              android:theme="@style/Theme.AppCompat.Light.NoActionBar">
+              <activity
+                android:name=".MainActivity"
+                android:exported="true">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN" />
+                  <category android:name="android.intent.category.LAUNCHER" />
+                </intent-filter>
+              </activity>
+            </application>
+          </manifest>
+          EOF
+
+          # 2) MainActivity.java
+          cat <<'EOF' > app/src/main/java/com/store/invoice/MainActivity.java
+          package com.store.invoice;
+
+          import android.os.Bundle;
+          import android.webkit.WebSettings;
+          import android.webkit.WebView;
+          import android.webkit.WebViewClient;
+          import androidx.appcompat.app.AppCompatActivity;
+
+          public class MainActivity extends AppCompatActivity {
+              @Override
+              protected void onCreate(Bundle savedInstanceState) {
+                  super.onCreate(savedInstanceState);
+                  WebView webView = new WebView(this);
+                  WebSettings settings = webView.getSettings();
+                  settings.setJavaScriptEnabled(true);
+                  settings.setDomStorageEnabled(true);
+                  webView.setWebViewClient(new WebViewClient());
+                  webView.loadUrl("file:///android_asset/index.html");
+                  setContentView(webView);
+              }
+          }
+          EOF
+
+          # 3) index.html (مربوط بملف مشروع2026م عبر Apps Script)
+          cat <<EOF > app/src/main/assets/index.html
+          <!DOCTYPE html>
+          <html lang="ar" dir="rtl">
+          <head>
+            <meta charset="UTF-8">
+            <meta name="viewport" content="width=device-width, initial-scale=1.0">
+            <title>مشروع 2026م</title>
+            <style>
+              body { font-family: Tahoma, Arial, sans-serif; background: #f2f5f8; margin: 0; padding: 16px; }
+              .card { background: #fff; border-radius: 12px; padding: 18px; max-width: 480px; margin: auto; box-shadow: 0 2px 8px rgba(0,0,0,.08); }
+              h2 { text-align: center; color: #0f4c81; margin: 0 0 14px; }
+              label { display: block; margin-top: 12px; font-weight: bold; font-size: 13px; }
+              input, select, textarea { width: 100%; padding: 10px; margin-top: 5px; border: 1px solid #cbd5e1; border-radius: 8px; box-sizing: border-box; }
+              button { width: 100%; margin-top: 18px; padding: 12px; background: #0f4c81; color: #fff; border: 0; border-radius: 8px; font-weight: bold; cursor: pointer; }
+              #status { margin-top: 12px; text-align: center; font-weight: bold; }
+            </style>
+          </head>
+          <body>
+            <div class="card">
+              <h2>إدخال بيانات مشروع 2026م</h2>
+              <form id="f">
+                <label>الورقة</label>
+                <select id="sheetName">
+                  <option value="إدخال بيانات المشروع">إدخال بيانات المشروع</option>
+                  <option value="قارئ العدادات">قارئ العدادات</option>
+                  <option value="تسجيل">تسجيل</option>
+                  <option value="الأصول النقدية">الأصول النقدية</option>
+                  <option value="قطع غيار">قطع غيار</option>
+                </select>
+                <label>رقم المشترك</label>
+                <input id="subscriberCode" required placeholder="مثال: 3216">
+                <label>قراءة العداد</label>
+                <input id="meterReading" type="number" placeholder="مثال: 3859">
+                <label>المبلغ</label>
+                <input id="amount" type="number" step="0.01" placeholder="1500.00">
+                <label>طريقة الدفع</label>
+                <select id="paymentMethod">
+                  <option value="نقدي">نقدي</option>
+                  <option value="الكريمي">بنك الكريمي / حاسب</option>
+                  <option value="العمقي">شركة العمقي</option>
+                  <option value="أمجاد">بنك أمجاد</option>
+                </select>
+                <label>ملاحظات</label>
+                <textarea id="notes" rows="2"></textarea>
+                <button type="submit">إرسال إلى قوقل شيت</button>
+                <div id="status"></div>
+              </form>
+            </div>
+            <script>
+              const GAS_URL = "${GAS_WEB_APP_URL}";
+              document.getElementById("f").addEventListener("submit", async (e) => {
+                e.preventDefault();
+                const st = document.getElementById("status");
+                st.textContent = "جاري الإرسال...";
+                const payload = {
+                  sheetName: document.getElementById("sheetName").value,
+                  subscriberCode: document.getElementById("subscriberCode").value,
+                  meterReading: document.getElementById("meterReading").value,
+                  amount: document.getElementById("amount").value,
+                  paymentMethod: document.getElementById("paymentMethod").value,
+                  notes: document.getElementById("notes").value
+                };
+                try {
+                  await fetch(GAS_URL, {
+                    method: "POST",
+                    mode: "no-cors",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify(payload)
+                  });
+                  st.style.color = "green";
+                  st.textContent = "تم الحفظ بنجاح!";
+                  e.target.reset();
+                } catch (err) {
+                  st.style.color = "red";
+                  st.textContent = "خطأ: " + err.message;
+                }
+              });
+            </script>
+          </body>
+          </html>
+          EOF
+
+          # 4) فك تشفير ملف التوقيع (يفضّل Secrets ثم الاحتياطي الداخلي)
+          KS_B64="${SECRET_KEYSTORE:-$KEYSTORE_BASE64_INLINE}"
+          if [ -n "$KS_B64" ]; then
+            echo "$KS_B64" | base64 --decode > app/key.p12
+          fi
+
+          # إنشاء keystore.properties مؤقت أثناء البناء فقط (لا يُحفظ في المستودع)
+          cat <<EOF > keystore.properties
+          storeFile=app/key.p12
+          storePassword=${SECRET_STORE_PASS:-$STORE_PASSWORD_INLINE}
+          keyAlias=${SECRET_ALIAS:-$KEY_ALIAS_INLINE}
+          keyPassword=${SECRET_KEY_PASS:-$KEY_PASSWORD_INLINE}
+          EOF
+
+      - name: Build APK
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: invoice-app
+          path: app/build/outputs/apk/debug/*.apk
